@@ -172,11 +172,13 @@ def main(argv):
     if len(argv) >= 3:
         inp, outp = argv[1], argv[2]
     else:
-        names = os.listdir("/input")
+        in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+        out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+        names = os.listdir(in_dir)
         name = names[0]
-        inp = "/input/" + name
-        outp = "/output/" + (name[:-3] + ".out" if name.endswith(".in") else name + ".out")
-        os.makedirs("/output", exist_ok=True)
+        inp = os.path.join(in_dir, name)
+        outp = os.path.join(out_dir, name[:-3] + ".out" if name.endswith(".in") else name + ".out")
+        os.makedirs(out_dir, exist_ok=True)
     with open(inp, "rb") as fh:
         data = list(map(int, fh.read().split()))
     out = []
