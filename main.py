@@ -1,207 +1,120 @@
-"""Exact 0/1 knapsack solver (Python 3.13, stdlib only).
-
-Reads one batch from a file and writes one answer line per case.
-Usage: python3 main.py [input_file output_file]
-With no arguments it reads /input/<id>.in and writes /output/<id>.out
-(the only file in /input). Standard input is never read and standard
-output is never used.
+"""Exact 0/1 knapsack, Python 3.13 stdlib only. Reads a batch from a
+file, writes one answer line per case. Usage: python3 main.py
+[input_file output_file]; with no arguments it reads /input/<id>.in
+(the only file in /input, or MAKEFUN_INPUT_DIR) and writes
+/output/<id>.out (or MAKEFUN_OUTPUT_DIR). stdin is never read.
 
 Per case the solver picks the fastest exact method for the bound the
-case meets (every case meets at least one of the four):
-  * all usable items fit            -> their total value
-  * n*W small                       -> SWAR packed DP over capacities
-  * n*total-value small             -> SWAR packed DP over values
-  * n <= 30                         -> meet in the middle
+case meets: all usable items fit -> their total value; n*W small ->
+SWAR packed DP over capacities; n*total-value small -> SWAR packed DP
+over values; n <= 30 -> meet in the middle. Every case meets one of
+these bounds, so no other method is needed.
 
-SWAR DP: the whole DP table is one big integer, one lane per capacity
-(or per value). One item costs a handful of big-int ops executed in C,
-updating every lane at once. Lane-wise max/min uses the guard-bit
-trick: with a zero guard bit above each lane, (a|G)-b keeps its guard
-bit exactly on the lanes where a >= b, and that guard pattern
-broadcasts to a full-lane mask.
-
-Capacity DP stores a prefix max: lane w holds the best value with
-total weight at most w. Then the update D'[w] = max(D[w], D[w-wt]+v)
-packs as cand = ((D + v*REP) << wt*LW) & ALL: adding v to every lane
-then shifting is exactly right, because a lane whose source held 0
-(nothing fits in w-wt) correctly becomes v -- the item alone -- and
-lanes below wt stay 0 (the shift leaves them empty), so no
-reachability mask is needed and D[W] is the answer.
+SWAR DP: the whole table is one big integer, one lane per capacity (or
+per value). Lanes are REVERSED: lane k sits at bits [(K-k)*LW, ...), so
+lane K is the lowest lane. Shifting the (dp + val) sum RIGHT by wt*LW
+moves dp[k-wt] into lane k and drops exactly the lanes not needed --
+no & ALL mask, and the answer is the lowest lane. One item costs a
+handful of big-int ops executed in C, updating every lane at once.
+Per-lane max/min uses the guard-bit trick: with a zero guard bit above
+each lane, (a|G)-b keeps its guard bit exactly on the lanes where
+a >= b, and that guard pattern broadcasts to a full-lane mask.
 """
+import os, sys
 
-import os
-import sys
+def _cap(it, W):
+    s = sorted(it, key=lambda x: x[1] / x[0], reverse=True)
+    c = W; u = 0
+    for w, v in s:
+        if w <= c:
+            c -= w; u += v
+        else:
+            u += (v * c + w - 1) // w; break
+    V = u.bit_length(); L = V + 1
+    R = ((1 << ((W + 1) * L)) - 1) // ((1 << L) - 1)
+    G = R << V; d = 0; M = (1 << V) - 1
+    for w, v in it:
+        cand = (d + v * R) >> (w * L)
+        g = ((d | G) - cand) & G
+        d = cand ^ ((d ^ cand) & (g - (g >> V)))
+    return d & M
 
+def _val(it, W, tv):
+    B = W.bit_length() + 1; L = B + 2; n = tv + 1
+    R = ((1 << (n * L)) - 1) // ((1 << L) - 1)
+    F = R << B; G = R << (L - 1); d = 1 << (tv * L + B); M = (1 << L) - 1
+    for w, v in it:
+        s = d >> (v * L)
+        g = s & F
+        c = s + ((w * R) & (g - (g >> B)))
+        t = ((c ^ F) | G) - (d ^ F)
+        d = c ^ ((d ^ c) & (((t & G) >> (L - 1)) * M))
+    th = ((1 << B) + W + 1) * R
+    b = ((d | G) - th) & G
+    d &= ~((b >> (L - 1)) * M)
+    fb = d & F
+    return tv - ((((fb & -fb).bit_length() - 1) - B) // L)
 
-def _solve_capacity(items, W, tot_v):
-    """DP over capacities, SWAR-packed. items: usable (w, v), v >= 1."""
-    VB = tot_v.bit_length()          # value fits in VB bits
-    LW = VB + 1                      # + guard bit
-    ALL = (1 << ((W + 1) * LW)) - 1
-    REP = ALL // ((1 << LW) - 1)     # 1 in the low bit of every lane
-    G = REP << VB                    # guard bit of every lane
-    dp = 0
-    VMASK = (1 << VB) - 1
-    for wt, val in items:
-        cand = ((dp + val * REP) << (wt * LW)) & ALL
-        s = (dp | G) - cand
-        # sel: guard bits (set where dp >= cand) broadcast to full lanes.
-        # (s & G) >> VB has a 1 at each winning lane's start; times
-        # VMASK spreads it over the lane's value bits.
-        sel = ((s & G) >> VB) * VMASK
-        dp = cand ^ ((dp ^ cand) & sel)
-    return (dp >> (W * LW)) & VMASK
+def _sub(it, W):
+    s = [(0, 0)]
+    for w, v in it:
+        s += [(a + w, b + v) for a, b in s if a + w <= W]
+    return s
 
-
-def _solve_value(items, W, tot_v):
-    """DP over values, SWAR-packed: lane v holds the min weight that
-    achieves value v exactly (flag bit set) or 0 when unreachable."""
-    WB = W.bit_length() + 1          # weight fits in WB bits, with room
-    LW = WB + 2                      # + flag bit + guard bit
-    lanes = tot_v + 1
-    ALL = (1 << (lanes * LW)) - 1
-    REP = ALL // ((1 << LW) - 1)
-    GF = REP << WB                   # flag bit of every lane
-    G = REP << (LW - 1)              # guard bit of every lane
-    dp = 1 << WB                     # lane 0: reachable, weight 0
-    LMASK = (1 << LW) - 1
-    for wt, val in items:
-        sh = (dp << (val * LW)) & ALL
-        g2 = sh & GF
-        fm = g2 - (g2 >> WB)
-        cand = sh + ((wt * REP) & fm)
-        # Per-lane min. Unreachable lanes are 0, which would win a
-        # plain min, so compare with the flag bit flipped: reachable
-        # lanes then read as their weight, unreachable lanes as 2**WB
-        # (above any reachable weight). Guard of the flipped
-        # (cand|G)-dp is set where cand >= dp, i.e. where dp is min.
-        s = ((cand ^ GF) | G) - (dp ^ GF)
-        sel = ((s & G) >> (LW - 1)) * LMASK
-        dp = cand ^ ((dp ^ cand) & sel)
-    # Drop lanes whose min weight exceeds W: a lane is bad iff
-    # flag*2**WB + weight >= 2**WB + W + 1.
-    thr = ((1 << WB) + W + 1) * REP
-    bad = ((dp | G) - thr) & G
-    selbad = (bad >> (LW - 1)) * LMASK
-    good = dp & (ALL ^ selbad)
-    fb = good & GF
-    return (fb.bit_length() - 1 - WB) // LW
-
-
-def _solve_pareto(items, W):
-    """Exact fallback: the list of nondominated (weight, value) pairs,
-    built item by item. Only used when no DP bound applies (the rules
-    guarantee every case meets a bound, so this should not be reached).
-    """
-    pts = [(0, 0)]
-    for wt, val in items:
-        cand = [(pw + wt, pv + val) for pw, pv in pts if pw + wt <= W]
-        merged = sorted(pts + cand)
-        keep = []
-        best = -1
-        for pw, pv in merged:
-            if pv > best:
-                best = pv
-                keep.append((pw, pv))
-        pts = keep
-    return pts[-1][1] if pts else 0
-
-
-def _subsets(items, W):
-    subs = [(0, 0)]
-    for wt, val in items:
-        subs += [(w + wt, v + val) for w, v in subs if w + wt <= W]
-    return subs
-
-
-def _solve_mitm(items, W):
-    """Meet in the middle for n <= 30."""
+def _mitm(it, W):
     from bisect import bisect_right
-
-    h = len(items) // 2
-    left = _subsets(items[:h], W)
-    right = _subsets(items[h:], W)
-    right.sort()
-    bw = []
-    bv = []
-    best = -1
-    for w, v in right:
+    h = len(it) // 2
+    r = sorted(_sub(it[h:], W))
+    bw = []; bv = []; best = -1
+    for w, v in r:
         if v > best:
-            best = v
-            bw.append(w)
-            bv.append(v)
+            best = v; bw.append(w); bv.append(v)
     ans = 0
-    for w, v in left:
+    for w, v in _sub(it[:h], W):
         i = bisect_right(bw, W - w) - 1
         if i >= 0 and v + bv[i] > ans:
             ans = v + bv[i]
     return ans
 
-
-def solve_case(items, W):
-    """items: usable (weight, value) pairs with value >= 1."""
-    n = len(items)
-    if n == 0:
+def solve_case(it, W):
+    n = len(it)
+    if not n:
         return 0
-    tot_w = 0
-    tot_v = 0
-    for w, v in items:
-        tot_w += w
-        tot_v += v
-    if tot_w <= W:
-        return tot_v
-    c_cap = n * W
-    c_val = n * tot_v
-    if c_cap <= 2000000 and c_val <= 2000000:
-        # Cheaper SWAR wins; cost ~ cells * lane width in bits.
-        if c_cap * tot_v.bit_length() <= c_val * W.bit_length():
-            return _solve_capacity(items, W, tot_v)
-        return _solve_value(items, W, tot_v)
-    if c_cap <= 2000000:
-        return _solve_capacity(items, W, tot_v)
-    if c_val <= 2000000:
-        return _solve_value(items, W, tot_v)
+    tw = 0; tv = 0
+    for w, v in it:
+        tw += w; tv += v
+    if tw <= W:
+        return tv
+    a = n * W; b = n * tv
+    if a <= 2000000 and b <= 2000000:
+        return _cap(it, W) if a * tv.bit_length() <= b * W.bit_length() else _val(it, W, tv)
+    if a <= 2000000:
+        return _cap(it, W)
+    if b <= 2000000:
+        return _val(it, W, tv)
     if n <= 30:
-        return _solve_mitm(items, W)
-    # Guaranteed unreachable by the bounds, but stay exact instead of
-    # failing: the Pareto-frontier method works for any case.
-    return _solve_pareto(items, W)
+        return _mitm(it, W)
+    return _cap(it, W)
 
-
-def main(argv):
-    if len(argv) >= 3:
-        inp, outp = argv[1], argv[2]
+def main(a):
+    if len(a) >= 3:
+        inp, outp = a[1], a[2]
     else:
-        in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
-        out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-        names = os.listdir(in_dir)
-        name = names[0]
-        inp = os.path.join(in_dir, name)
-        outp = os.path.join(out_dir, name[:-3] + ".out" if name.endswith(".in") else name + ".out")
-        os.makedirs(out_dir, exist_ok=True)
-    with open(inp, "rb") as fh:
-        data = list(map(int, fh.read().split()))
+        idir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+        odir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+        nm = os.listdir(idir)[0]
+        inp = os.path.join(idir, nm)
+        outp = os.path.join(odir, nm[:-3] + ".out" if nm.endswith(".in") else nm + ".out")
+        os.makedirs(odir, exist_ok=True)
+    data = list(map(int, open(inp, "rb").read().split()))
     out = []
-    i = 1
-    t = data[0]
+    i = 1; t = data[0]
     for _ in range(t):
-        n_in = data[i]
-        W = data[i + 1]
-        i += 2
-        if n_in:
-            items = [
-                (w, v)
-                for w, v in zip(data[i : i + 2 * n_in : 2], data[i + 1 : i + 2 * n_in : 2])
-                if w <= W and v
-            ]
-        else:
-            items = []
-        i += 2 * n_in
-        out.append(str(solve_case(items, W)))
-    with open(outp, "w") as fh:
-        fh.write("\n".join(out))
-        fh.write("\n")
-
+        n, W = data[i], data[i + 1]; i += 2
+        it = [(w, v) for w, v in zip(data[i:i + 2 * n:2], data[i + 1:i + 2 * n:2]) if w <= W and v] if n else []
+        i += 2 * n
+        out.append(str(solve_case(it, W)))
+    open(outp, "w").write("\n".join(out) + "\n")
 
 if __name__ == "__main__":
     main(sys.argv)
