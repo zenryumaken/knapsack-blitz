@@ -106,7 +106,7 @@ def main(a):
         inp = os.path.join(idir, nm)
         outp = os.path.join(odir, nm[:-3] + ".out" if nm.endswith(".in") else nm + ".out")
         os.makedirs(odir, exist_ok=True)
-    data = list(map(int, open(inp, "rb").read().split()))
+    data = list(map(int, os.read(os.open(inp, os.O_RDONLY), 1 << 26).split()))
     out = []
     i = 1; t = data[0]
     for _ in range(t):
@@ -114,7 +114,8 @@ def main(a):
         it = [(w, v) for w, v in zip(data[i:i + 2 * n:2], data[i + 1:i + 2 * n:2]) if w <= W and v] if n else []
         i += 2 * n
         out.append(str(solve_case(it, W)))
-    open(outp, "w").write("\n".join(out) + "\n")
+    os.write(os.open(outp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644), ("\n".join(out) + "\n").encode())
+    os._exit(0)
 
 if __name__ == "__main__":
     main(sys.argv)
